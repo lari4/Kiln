@@ -647,3 +647,161 @@ Think step by step, explaining your reasoning.
 
 ---
 
+## 5. Chat Formatting & Multi-Turn Strategies
+
+These strategies control how prompts and thinking instructions are delivered to the model across one or more conversation turns.
+
+### 5.1 Single Turn Formatter
+
+**Location:** `libs/core/kiln_ai/adapters/chat/chat_formatter.py:SingleTurnFormatter`
+
+**Purpose:** Simple single-turn conversation with system message and user input.
+
+**Usage:** Default strategy for most tasks without chain-of-thought reasoning.
+
+**Message Flow:**
+
+```
+Turn 1 (final):
+  - System: {system_message (the built prompt)}
+  - User: {user_input}
+  - Assistant: {output}
+```
+
+---
+
+### 5.2 Two-Message Chain-of-Thought Formatter (Legacy)
+
+**Location:** `libs/core/kiln_ai/adapters/chat/chat_formatter.py:TwoMessageCotLegacyFormatter`
+
+**Purpose:** Legacy two-turn format where thinking instructions are delivered as a system message after the user input.
+
+**Usage:** Older CoT implementation, maintained for backwards compatibility.
+
+**Message Flow:**
+
+```
+Turn 1 (intermediate):
+  - System: {system_message (the built prompt)}
+  - User: {user_input}
+  - System: {thinking_instructions}
+  - Assistant: {chain_of_thought_reasoning}
+
+Turn 2 (final):
+  - User: "Considering the above, return a final result."
+  - Assistant: {final_output}
+```
+
+**Constant:** `COT_FINAL_ANSWER_PROMPT = "Considering the above, return a final result."`
+
+**Intermediate Outputs:** Stores `chain_of_thought` reasoning for later inspection.
+
+---
+
+### 5.3 Two-Message Chain-of-Thought Formatter (Current)
+
+**Location:** `libs/core/kiln_ai/adapters/chat/chat_formatter.py:TwoMessageCotFormatter`
+
+**Purpose:** Current two-turn format where thinking instructions are included in the user message.
+
+**Usage:** Preferred CoT implementation for most models. Better encapsulation of instructions.
+
+**Message Flow:**
+
+```
+Turn 1 (intermediate):
+  - System: {system_message (the built prompt)}
+  - User: "The input is:\n<user_input>\n{user_input}\n</user_input>\n\n{thinking_instructions}"
+  - Assistant: {chain_of_thought_reasoning}
+
+Turn 2 (final):
+  - User: "Considering the above, return a final result."
+  - Assistant: {final_output}
+```
+
+**Special Case:** For full_trace evaluations (detected by presence of `<conversation_history>`), the input is not wrapped in `<user_input>` tags to avoid confusing the judge model.
+
+**Intermediate Outputs:** Stores `chain_of_thought` reasoning for later inspection.
+
+---
+
+### 5.4 Single Turn R1 Thinking Formatter
+
+**Location:** `libs/core/kiln_ai/adapters/chat/chat_formatter.py:SingleTurnR1ThinkingFormatter`
+
+**Purpose:** Single-turn format for R1-style models that generate thinking inline with their output using special tags.
+
+**Usage:** Used with models like DeepSeek R1 that have built-in reasoning capabilities and use `<think>` tags.
+
+**Message Flow:**
+
+```
+Turn 1 (final):
+  - System: {system_message (the built prompt)}
+  - User: {user_input}
+  - Assistant: {output_with_embedded_thinking}
+```
+
+**Note:** R1 models embed their thinking process within their response using special formatting, so no separate thinking turn is needed.
+
+---
+
+## 6. Summary of Prompt Flow
+
+### Typical Task Execution Flow
+
+1. **Task Definition** → Contains `instruction`, `requirements`, and optional `thinking_instruction`
+2. **Prompt Builder Selection** → Chooses strategy (Simple, Few-Shot, Multi-Shot, etc.)
+3. **Prompt Building** → Combines instruction, requirements, and examples
+4. **Chat Formatter Selection** → Chooses delivery strategy (Single Turn, Two-Message CoT, etc.)
+5. **Message Formatting** → Structures the prompt into chat messages
+6. **Model Execution** → Sends messages to LLM
+7. **Output Collection** → Gathers response and any intermediate outputs (thinking)
+
+### Evaluation Flow
+
+1. **Task Run** → Model generates output for a task
+2. **Evaluator Task Creation** → Creates G-Eval/LLM-as-Judge task with:
+   - System instruction about evaluation job
+   - Chain-of-thought instructions with eval steps
+   - Output schema for scores
+3. **Run Description Building** → Formats the data to evaluate:
+   - `final_answer`: Just input + output
+   - `reference_answer`: Input + output + ground truth
+   - `full_trace`: Complete conversation history with tool calls
+4. **Evaluator Execution** → LLM judges the output
+5. **Score Calculation**:
+   - G-Eval: Weighted average using logprobs
+   - LLM-as-Judge: Direct score from output
+
+### Repair Flow
+
+1. **Failed Evaluation** → Evaluator determines output is insufficient
+2. **Repair Task Creation** → Creates specialized repair task with:
+   - Repair system instruction
+   - Requirement to prioritize evaluator feedback
+3. **Repair Input Building** → Combines:
+   - Original prompt
+   - Original input
+   - Original output
+   - Evaluator feedback
+4. **Repair Execution** → Model generates improved output
+5. **Repaired Output Storage** → Saved for use in future examples
+
+### Data Generation Flow
+
+1. **Topic Tree Generation**:
+   - Start with root topic
+   - Generate subtopics recursively
+   - Build hierarchical tree structure
+2. **Sample Generation**:
+   - For each topic in tree
+   - Generate diverse input samples
+   - Apply custom guidance if needed (e.g., adversarial)
+3. **Q&A Generation** (for RAG):
+   - Extract document chunks
+   - Generate realistic queries
+   - Create reference answers
+
+---
+
