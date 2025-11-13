@@ -771,3 +771,579 @@ assistant:
 
 ---
 
+## 4. Repair Pipeline
+
+### Overview
+Improves model outputs based on evaluator feedback. When an evaluation determines that output is insufficient, the repair pipeline generates an improved version.
+
+### ASCII Flow Diagram
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                          REPAIR PIPELINE                                 │
+└─────────────────────────────────────────────────────────────────────────┘
+
+Failed Evaluation
+    │
+    ├─── Task Run: Original input/output
+    ├─── Eval Scores: Low scores indicating failure
+    └─── Eval Reasoning: Chain-of-thought explaining issues
+         │
+         ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│                    BUILD REPAIR TASK                                     │
+└──────────────────────────────────────────────────────────────────────────┘
+         │
+         ▼
+┌──────────────────┐
+│ Extract Original │  From task_run.output.source.properties:
+│    Prompt        │  - prompt_id (e.g., "simple", "few_shot_cot")
+│                  │  - Rebuild original prompt using prompt builder
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│ Build Repair Task Input (Structured JSON)                               │
+│                                                                          │
+│ {                                                                        │
+│   "original_prompt": "{rebuilt_prompt_from_task}",                      │
+│   "original_input": "{task_run.input}",                                 │
+│   "original_output": "{task_run.output.output}",                        │
+│   "evaluator_feedback": "{formatted_eval_feedback}"                     │
+│ }                                                                        │
+└────────┬─────────────────────────────────────────────────────────────────┘
+         │
+         ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│ Evaluator Feedback Formatting                                           │
+│                                                                          │
+│ For each failed metric:                                                 │
+│ - Metric: {metric_name}                                                 │
+│ - Score: {score} (threshold: {passing_threshold})                       │
+│ - Reasoning: {cot_reasoning_for_metric}                                 │
+│                                                                          │
+│ Example:                                                                 │
+│ "The output failed the following evaluations:                           │
+│                                                                          │
+│  Metric: Accuracy                                                        │
+│  Score: 2/5 (threshold: 4/5)                                            │
+│  Reasoning: The output contains factual errors. It states that Paris    │
+│  is in Germany, which is incorrect. Paris is the capital of France.     │
+│                                                                          │
+│  Metric: Clarity                                                         │
+│  Score: fail (threshold: pass)                                          │
+│  Reasoning: The response is unclear and confusing..."                   │
+└────────┬─────────────────────────────────────────────────────────────────┘
+         │
+         ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│ Repair Task System Instruction                                          │
+│                                                                          │
+│ "You are an assistant which helps improve output from another assistant │
+│  (original assistant). You'll be provided a task that the original      │
+│  assistant executed (prompt), the input it was given, and the output it │
+│  generated. An evaluator has determined that the output it generated    │
+│  did not satisfy the task and should be improved. The evaluator will    │
+│  provide feedback describing what should be improved. Your job is to    │
+│  understand the evaluator's feedback and improve the response."         │
+│                                                                          │
+│ Requirements:                                                            │
+│ 1) Follow Eval Feedback: The evaluator's feedback is the most important │
+│    thing to consider. If it conflicts with the original task            │
+│    instruction or prompt, prioritize the evaluator's feedback.          │
+└────────┬─────────────────────────────────────────────────────────────────┘
+         │
+         ▼
+┌──────────────────┐
+│ Prompt Builder   │  Uses Simple prompt builder
+│   (Simple)       │  (repair task is simple, no examples)
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────┐
+│ Chat Formatter   │  Can use any chat strategy
+│  (User choice)   │  (single_turn, two_message_cot, etc.)
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────┐
+│  LLM Execution   │  Model processes repair task
+│                  │  - Understands original task
+│                  │  - Analyzes original output
+│                  │  - Considers evaluator feedback
+│                  │  - Generates improved output
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────┐
+│ Repaired Output  │  Improved version addressing eval feedback
+│                  │  Conforms to original task's output schema
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│ Save Repaired Output                                                    │
+│                                                                          │
+│ task_run.repaired_output = {                                            │
+│   output: {repaired_output},                                            │
+│   source: {repair_task_metadata}                                        │
+│ }                                                                        │
+│ task_run.repair_instructions = {evaluator_feedback}                     │
+└────────┬─────────────────────────────────────────────────────────────────┘
+         │
+         ▼
+Optional: Re-evaluate Repaired Output
+         │
+         ▼
+┌──────────────────┐
+│ Evaluation       │  Run same evaluation on repaired output
+│  Pipeline        │  - Should score higher
+│                  │  - Validates repair was successful
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────┐
+│ Updated Scores   │  If passing:
+│                  │  - Mark as repaired ✓
+│                  │  - Use in future examples (RepairsPromptBuilder)
+│                  │  If still failing:
+│                  │  - Optionally repair again
+│                  │  - Or adjust eval criteria
+└──────────────────┘
+```
+
+### Data Flow
+
+#### Input Data
+- **Original Task Run**: The run that failed evaluation
+- **Evaluation Results**: Scores, reasoning, and failure criteria
+- **Original Task**: To access prompt builder settings
+
+#### Repair Task Construction
+
+**Input Schema:**
+```json
+{
+  "original_prompt": "string - the prompt used for original task",
+  "original_input": "string - the input given to original assistant",
+  "original_output": "string - the output from original assistant",
+  "evaluator_feedback": "string - detailed feedback from evaluator"
+}
+```
+
+**Evaluator Feedback Format:**
+```
+The output failed the following evaluations:
+
+Metric: {metric_1.name}
+Score: {score} (threshold: {threshold})
+Reasoning: {chain_of_thought_for_metric_1}
+
+Metric: {metric_2.name}
+Score: {score} (threshold: {threshold})
+Reasoning: {chain_of_thought_for_metric_2}
+...
+```
+
+#### Prompt Construction
+
+**System Instruction:** (from RepairTaskRun class)
+```
+You are an assistant which helps improve output from another assistant (original assistant).
+You'll be provided a task that the original assistant executed (prompt), the input it was
+given, and the output it generated. An evaluator has determined that the output it generated
+did not satisfy the task and should be improved. The evaluator will provide feedback describing
+what should be improved. Your job is to understand the evaluator's feedback and improve the
+response.
+
+Your response should respect the following requirements:
+1) Follow Eval Feedback: The evaluator's feedback is the most important thing to consider.
+   If it conflicts with the original task instruction or prompt, prioritize the evaluator's
+   feedback.
+```
+
+**Output Schema:** Same as original task (ensures compatibility)
+
+#### LLM Processing
+
+The repair model needs to:
+1. Understand the original task requirements (from original_prompt)
+2. Identify what was wrong with original output (from evaluator_feedback)
+3. Generate improved output that addresses the issues
+4. Follow the same output format as original task
+
+**Key Principle:** Evaluator feedback takes priority over original instructions if they conflict.
+
+#### Output Data
+- **Repaired Output**: Improved version stored in task_run.repaired_output
+- **Repair Instructions**: Evaluator feedback stored in task_run.repair_instructions
+- **Source Metadata**: Tracks which repair task and settings were used
+
+### Use in Future Examples
+
+Repaired outputs are prioritized in prompt builders:
+
+**RepairsPromptBuilder Format:**
+```
+## Example 1
+
+Input: {original_input}
+
+Initial Output Which Was Insufficient: {original_output}
+
+Instructions On How to Improve the Initial Output: {repair_instructions}
+
+Repaired Output Which is Sufficient: {repaired_output}
+```
+
+**MultiShotPromptBuilder / FewShotPromptBuilder:**
+- First priority: Collect repaired outputs
+- Second priority: High-rated outputs (4+ stars)
+- Repaired outputs teach the model about common mistakes and fixes
+
+### Repair Loop
+
+```
+Task Run (initial)
+    │
+    ▼
+Evaluation → Failed
+    │
+    ▼
+Repair → Repaired Output
+    │
+    ▼
+Re-evaluation → Pass ✓
+    │
+    ▼
+Use as training example
+```
+
+Or if repair fails:
+```
+Repair → Still failing
+    │
+    ├──► Repair again (manual or automated)
+    ├──► Adjust evaluation criteria
+    └──► Investigate prompt/task definition
+```
+
+---
+
+## 5. RAG Q&A Evaluation Pipeline
+
+### Overview
+Generates Q&A pairs from documents and evaluates RAG systems against these reference answers.
+
+### ASCII Flow Diagram
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                   RAG Q&A EVALUATION PIPELINE                            │
+└─────────────────────────────────────────────────────────────────────────┘
+
+┌──────────────────────────────────────────────────────────────────────────┐
+│                    PHASE 1: Q&A PAIR GENERATION                          │
+└──────────────────────────────────────────────────────────────────────────┘
+
+Document Corpus
+    │
+    ├─── Document 1: "Pittsburgh.txt"
+    ├─── Document 2: "Kiln_Tools.md"
+    └─── Document 3: ...
+         │
+         ▼
+For Each Document:
+         │
+         ▼
+┌──────────────────┐
+│ Chunk Document   │  Split into parts (e.g., 2000 tokens each)
+│                  │  Maintain context/overlap between chunks
+└────────┬─────────┘
+         │
+         ▼
+For Each Chunk (or whole doc if small):
+         │
+         ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│ Q&A Generation Prompt Builder                                           │
+│                                                                          │
+│ Prompt: generate_qna_generation_prompt(guidance)                        │
+│                                                                          │
+│ System: "You are a **Q&A generation assistant**."                       │
+│                                                                          │
+│ Input Variables:                                                         │
+│  - kiln_data_gen_document_name: "Pittsburgh"                            │
+│  - kiln_data_gen_part_text: [chunk_text]                                │
+│  - kiln_data_gen_num_samples: N                                         │
+│                                                                          │
+│ Guidelines:                                                              │
+│  - Generate realistic user queries                                      │
+│  - Answers must be factually correct from text                          │
+│  - Avoid subjective/unanswerable queries                                │
+│  - Natural phrasing or search-style queries                             │
+│                                                                          │
+│ Output Format:                                                           │
+│ {                                                                        │
+│   "generated_qna_pairs": [                                               │
+│     {"query": "...", "answer": "..."},                                   │
+│     ...                                                                  │
+│   ]                                                                      │
+│ }                                                                        │
+└────────┬─────────────────────────────────────────────────────────────────┘
+         │
+         ▼
+┌──────────────────┐
+│  LLM Generation  │  Generates Q&A pairs from document chunk
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────┐
+│ Parse & Validate │  Extract JSON structure
+│   Q&A Pairs      │  Validate: query + answer fields
+│                  │  Check: exactly N pairs generated
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────┐
+│ Store Q&A Pairs  │  Save with metadata:
+│                  │  - Document name
+│                  │  - Chunk index
+│                  │  - Generation settings
+└────────┬─────────┘
+         │
+         └──► Repeat for all chunks/documents
+         │
+         ▼
+┌──────────────────┐
+│ Complete Q&A     │  Reference dataset ready for evaluation
+│   Dataset        │  Each pair: {query, answer, document_source}
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│                    PHASE 2: RAG SYSTEM EVALUATION                        │
+└──────────────────────────────────────────────────────────────────────────┘
+
+For Each Q&A Pair:
+         │
+         ▼
+┌──────────────────┐
+│ RAG Task         │  Task that uses RAG tools
+│ Execution        │  Input: {query from Q&A pair}
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────┐
+│ Query → RAG      │  Example:
+│                  │  Query: "What is Pittsburgh's population?"
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────┐
+│ Document         │  RAG retrieves relevant documents
+│  Retrieval       │  - Vector search
+│                  │  - Keyword search
+│                  │  - Hybrid search
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────┐
+│ Retrieved Docs   │  Top K documents with relevance scores
+│                  │  May or may not include source document
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────┐
+│ LLM Generation   │  Generate answer using retrieved context
+│  with Context    │
+│                  │  System: {task.instruction}
+│                  │  User: {query}
+│                  │  Context: {retrieved_docs}
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────┐
+│ RAG Output       │  "Pittsburgh's population is 302,971 (2020 census)."
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│                    PHASE 3: REFERENCE ANSWER EVALUATION                  │
+└──────────────────────────────────────────────────────────────────────────┘
+         │
+         ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│ Build Evaluation Input                                                  │
+│                                                                          │
+│ Input: {query}                                                           │
+│ Output: {rag_output}                                                     │
+│ Reference Answer: {answer from Q&A pair}                                │
+└────────┬─────────────────────────────────────────────────────────────────┘
+         │
+         ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│ Evaluation Pipeline (reference_answer type)                             │
+│                                                                          │
+│ System: "Your job to evaluate a model's performance on a task."         │
+│                                                                          │
+│ User: "The model was given the following input:                         │
+│        <eval_data>{query}</eval_data>                                   │
+│                                                                          │
+│        The model produced the following output:                         │
+│        <eval_data>{rag_output}</eval_data>                              │
+│                                                                          │
+│        This is the reference answer:                                    │
+│        <eval_data>{reference_answer}</eval_data>                        │
+│                                                                          │
+│        Think step by step:                                              │
+│        1) Does output contain same factual information as reference?    │
+│        2) Is output concise and relevant like reference?                │
+│        3) Does output avoid hallucinating beyond reference?"            │
+└────────┬─────────────────────────────────────────────────────────────────┘
+         │
+         ▼
+┌──────────────────┐
+│ Evaluator LLM    │  Judges RAG output vs reference
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────┐
+│ Evaluation       │  {
+│   Scores         │    "accuracy": 0.9,
+│                  │    "relevance": 1.0,
+│                  │    "no_hallucination": "pass"
+└────────┬─────────┘  }
+         │
+         └──► Repeat for all Q&A pairs
+         │
+         ▼
+┌──────────────────┐
+│ Aggregate        │  Calculate:
+│   Metrics        │  - Average accuracy
+│                  │  - Pass rate
+│                  │  - Per-document breakdown
+│                  │  - Identify failure patterns
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────┐
+│ RAG Evaluation   │  Overall RAG system performance
+│   Report         │  - Which documents work well
+│                  │  - Which queries fail
+│                  │  - Hallucination rate
+│                  │  - Retrieval effectiveness
+└──────────────────┘
+```
+
+### Data Flow
+
+#### Phase 1: Q&A Generation
+
+**Input:**
+- Documents (text, markdown, PDF, etc.)
+- Chunking strategy (size, overlap)
+- Number of Q&A pairs per chunk
+- Optional guidance
+
+**Process:**
+1. Load documents from corpus
+2. Chunk large documents
+3. For each chunk:
+   - Build Q&A generation prompt
+   - Include document name and chunk text
+   - LLM generates N query-answer pairs
+   - Validate JSON structure
+   - Store with metadata
+
+**Prompt Guidelines:**
+- Queries must be answerable from text
+- Answers must be factual (no opinions)
+- Avoid overly specific or general queries
+- Mix question formats (natural, search-style)
+
+**Output:**
+```json
+{
+  "generated_qna_pairs": [
+    {
+      "query": "Pittsburgh population",
+      "answer": "The population of Pittsburgh is 302,971 according to the 2020 census."
+    },
+    {
+      "query": "what state is Pittsburgh in",
+      "answer": "Pittsburgh is in the state of Pennsylvania."
+    }
+  ]
+}
+```
+
+#### Phase 2: RAG Execution
+
+**Input:**
+- Q&A pairs (queries)
+- RAG task configuration
+- Document corpus (indexed for retrieval)
+
+**Process:**
+1. For each query:
+   - Execute RAG retrieval
+   - Get top K relevant documents
+   - Generate answer using retrieved context
+   - Store RAG output with trace
+
+**RAG Components:**
+- Retrieval: Vector search, keyword search, or hybrid
+- Ranking/Reranking: Score and order documents
+- Generation: LLM synthesizes answer from context
+
+#### Phase 3: Evaluation
+
+**Evaluation Type:** `reference_answer`
+
+**Input:**
+- Query (from Q&A pair)
+- RAG Output (from Phase 2)
+- Reference Answer (from Q&A pair)
+
+**Eval Steps (typical):**
+```
+1) Does the output contain the same factual information as the reference answer?
+2) Is the output concise and relevant like the reference?
+3) Does the output avoid hallucinating information not in the reference?
+```
+
+**Scoring:**
+- Accuracy: How well does it match reference? (1-5 or 0.0-1.0)
+- Relevance: Is it on-topic? (pass/fail)
+- No Hallucination: Does it only use reference info? (pass/fail/critical)
+
+**Output:**
+- Per-query scores
+- Aggregate metrics across all Q&A pairs
+- Failure analysis (which docs/queries fail)
+
+### Use Cases
+
+1. **RAG System Development**
+   - Generate test set from your corpus
+   - Iterate on retrieval and generation
+   - Measure improvements quantitatively
+
+2. **Document Coverage Testing**
+   - Ensure all important docs have Q&A pairs
+   - Test if retrieval finds correct documents
+   - Identify gaps in corpus
+
+3. **Hallucination Detection**
+   - Reference answers provide ground truth
+   - Catch when RAG adds unsupported info
+   - Critical for high-stakes applications
+
+4. **Continuous Monitoring**
+   - Re-run evaluation after corpus updates
+   - Detect degradation in RAG performance
+   - A/B test different RAG configurations
+
+---
+
