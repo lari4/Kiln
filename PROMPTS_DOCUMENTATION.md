@@ -253,3 +253,180 @@ When generating Q&A pairs, focus on generating queries and answers that are rele
 
 ---
 
+## 2. Evaluation & Judging Prompts
+
+These prompts are used to evaluate model outputs using G-Eval and LLM-as-Judge methodologies.
+
+### 2.1 G-Eval / LLM-as-Judge System Instruction
+
+**Location:** `libs/core/kiln_ai/adapters/eval/g_eval.py:GEvalTask.__init__()`
+
+**Purpose:** Main system instruction for evaluating a model's performance on a task. This prompt sets up the evaluator LLM to judge another model's output based on specified evaluation criteria.
+
+**Usage:** Used in both G-Eval (with logprobs weighting) and LLM-as-Judge (direct scoring) evaluation methods. The evaluator uses chain-of-thought reasoning to assess the model's performance.
+
+**Parameters:**
+- `task_description`: Optional description of the task being evaluated
+- `eval_steps`: List of evaluation criteria/steps to follow
+- `output_scores`: Scoring metrics with their rating types (five_star, pass/fail, etc.)
+
+**Prompt:**
+
+```
+Your job to evaluate a model's performance on a task. Blocks will be marked with <eval_data> tags.
+
+{optional_task_description}
+
+{chain_of_thought_instructions}
+```
+
+Where `{optional_task_description}` (if provided):
+```
+The task the model was given is as follows:
+<eval_data>
+<task_description>{task_description}</task_description>
+</eval_data>
+```
+
+Where `{chain_of_thought_instructions}` (single step):
+```
+First, think step by step about the model's performance following this evaluation step:
+
+{eval_step}
+```
+
+Where `{chain_of_thought_instructions}` (multiple steps):
+```
+First, think step by step about the model's performance following these evaluation steps:
+
+1) {eval_step_1}
+2) {eval_step_2}
+...
+```
+
+**Output Schema:** The evaluator returns structured JSON with scores for each metric. Score descriptions vary by rating type:
+
+- **Five-star rating (1-5):** "The rating should be between 1 and 5, with 1 being the worst and 5 being the best."
+- **Pass/Fail:** "The rating should be either 'pass' or 'fail'."
+- **Pass/Fail/Critical:** "The rating should be either 'pass', 'fail', or 'critical' where critical a very severe failure."
+
+---
+
+### 2.2 Final Answer Evaluation Format
+
+**Location:** `libs/core/kiln_ai/adapters/eval/g_eval.py:generate_final_answer_run_description()`
+
+**Purpose:** Formats the input and output of a model for evaluation when only the final answer is being judged (no conversation history or reference answer).
+
+**Usage:** Used for `EvalDataType.final_answer` evaluations where you only care about the model's final output given an input.
+
+**Prompt:**
+
+```
+The model was given the following input for the task:
+<eval_data>
+{eval_input}
+</eval_data>
+
+The model produced the following output for the task:
+<eval_data>
+{eval_output}
+</eval_data>
+```
+
+---
+
+### 2.3 Reference Answer Evaluation Format
+
+**Location:** `libs/core/kiln_ai/adapters/eval/g_eval.py:generate_ref_ans_run_description()`
+
+**Purpose:** Formats evaluation data when comparing model output against a reference (ground truth) answer. Commonly used for RAG Q&A evaluations.
+
+**Usage:** Used for `EvalDataType.reference_answer` evaluations, particularly in RAG systems where you have ground truth Q&A pairs.
+
+**Prompt:**
+
+```
+The model was given the following input for the task:
+<eval_data>
+{eval_input}
+</eval_data>
+
+The model produced the following output for the task:
+<eval_data>
+{eval_output}
+</eval_data>
+
+This is the reference answer:
+<eval_data>
+{reference_answer}
+</eval_data>
+```
+
+---
+
+### 2.4 Full Trace Evaluation Format
+
+**Location:** `libs/core/kiln_ai/adapters/eval/g_eval.py:generate_full_trace_run_description()`
+
+**Purpose:** Formats the complete conversation history including tool calls for evaluation. Used to evaluate multi-turn interactions and appropriate tool usage.
+
+**Usage:** Used for `EvalDataType.full_trace` evaluations, particularly when evaluating tool usage, multi-turn conversations, or reasoning chains.
+
+**Prompt:**
+
+```
+The model was given the following <user_input> for the <task_description>:
+<eval_data>
+<user_input>{eval_input}</user_input>
+</eval_data>
+
+The model was given the following <appropriate_tool_use_guidelines> guidelines:
+<eval_data>
+<appropriate_tool_use_guidelines>
+{appropriate_tool_use_guidelines}
+</appropriate_tool_use_guidelines>
+</eval_data>
+
+{optional_inappropriate_guidelines}
+
+{available_tools_section}
+
+This is the full conversation history for the task run:
+<eval_data>
+<conversation_history>{conversation_history}</conversation_history>
+</eval_data>
+```
+
+Where `{optional_inappropriate_guidelines}` (if provided):
+```
+The model was given the following <inappropriate_tool_use_guidelines> guidelines:
+<eval_data>
+<inappropriate_tool_use_guidelines>
+{inappropriate_tool_use_guidelines}
+</inappropriate_tool_use_guidelines>
+</eval_data>
+```
+
+Where `{available_tools_section}`:
+```
+This is the list of tools available to the model:
+<eval_data>
+<available_tools>{available_tools}</available_tools>
+</eval_data>
+```
+
+Or if no tools:
+```
+There were no tools available to the model.
+```
+
+**Conversation History Format:** The conversation history is formatted by `EvalTraceFormatter` with messages tagged as:
+- `<user_message>...</user_message>`
+- `<assistant_message>...</assistant_message>`
+- `<assistant_reasoning_message>...</assistant_reasoning_message>` (for chain-of-thought)
+- `<assistant_requested_tool_calls>...</assistant_requested_tool_calls>`
+- `<tool_tool_message>...</tool_tool_message>` (tool outputs)
+
+---
+
